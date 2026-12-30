@@ -1,0 +1,296 @@
+# SMA eCharger an einem SMA System Manager, fuer evcc 0.321.1
+# Wenn evcc laedt: Schnellladen, evcc gibt die Leistung vor (ab 6 A). Sonst regelt SMA im Modus Solar, bei "Aus" Ladestopp.
+# Wechselt jemand von aussen von Schnellladen auf Solar (4718 auf 4719), stellt sich evcc selbst auf "Smart".
+# Stoppt jemand von aussen (SMA-App: Wallbox geht von 4718 auf 4721), stellt sich evcc selbst auf "Aus".
+# Startet jemand von aussen bei "Aus", geht evcc auf "Schnell" (App: Schnellladen) oder "Smart" (App: Ueberschuss).
+# Voraussetzung an der Wallbox: "Modbus P-Vorgaben auf Eingang 2" = Ein. Der Ladepunkt muss "eCharger" heissen.
+status:
+  source: js
+  vm: echarger
+  script: |
+    var s = {200111: "A", 200112: "B", 200114: "B", 5169: "B", 200113: "C"}[code] || "F"; /* TEST-SOLAR alt: s == "C" && modus != 4718 ? "B" : s; */
+    s == "C" && modus != 4718 && modus != 4719 ? "B" : s;
+  in:
+  - name: code
+    type: int
+    config:
+      source: modbus
+      uri: 192.168.30.14:502
+      id: 3
+      register:
+        address: 35463
+        type: input
+        decode: uint32
+  - name: modus
+    type: int
+    config:
+      source: modbus
+      uri: 192.168.30.14:502
+      id: 3
+      register:
+        address: 41471
+        type: holding
+        decode: uint32
+enabled:
+  source: js
+  vm: echarger
+  script: |
+    var lm = typeof lastM === "undefined" ? 0 : lastM;
+    if (lm == 4718 && modus == 4719 && wunsch == "voll") { extSolar = true; }
+    lastM = modus;
+    /* TEST-SOLAR alt: var an = modus == 4718; */
+    var an = modus == 4718 || modus == 4719;
+    if (wunsch == "aus") {
+      if (modus == 4721) { vorher = 4721; warAus = true; }
+      brauchtSolar = false; an = modus != 4721;
+    } else {
+      brauchtSolar = typeof warAus != "undefined" && warAus && wunsch == "solar" && modus == 4721;
+      if (brauchtSolar) { an = true; } else { warAus = false; }
+    }
+    // TEST-QUELLE: evcc-Modus wurde in evcc geaendert und passt nicht zum Register -> evcc melden "aus", evcc gleicht per Freigabe-Regel an (schreibt 4718/4719)
+    var qg = typeof qsperre === "undefined" ? 0 : qsperre; if (qg > 0) { qsperre = qg - 1; }
+    var lw = typeof lastW === "undefined" ? wunsch : lastW; lastW = wunsch;
+    if (lw != wunsch) { pendW = true; } // Aenderung merken, bis die Sperre abgelaufen ist
+    var mism = (wunsch == "solar" && modus == 4718) || (wunsch == "voll" && modus == 4719);
+    if (typeof pendW !== "undefined" && pendW && qg == 0) { pendW = false; if (mism && an) { qsperre = 3; an = false; } }
+    an;
+  in:
+  - name: modus
+    type: int
+    config:
+      source: modbus
+      uri: 192.168.30.14:502
+      id: 3
+      register:
+        address: 41471
+        type: holding
+        decode: uint32
+  - name: wunsch
+    type: string
+    config:
+      source: http
+      uri: http://localhost:7070/api/state
+      jq: '[(.result // .).loadpoints[]? | select(.title == "eCharger") | if .mode == "off" then "aus" elif .mode == "now" or .smartCostActive or .planActive or .minSocNotReached then "voll" else "solar" end][0] // "solar"'
+enable:
+  source: js
+  vm: echarger
+  script: |
+    var v = typeof vorher == "undefined" ? 0 : vorher;
+    var stopp = enable && (v == 4718 || v == 4719) && modus == 4721 && wunsch != "aus";
+    var start = (v == 4721 && (modus == 4718 || modus == 4719) && wunsch == "aus") || (v != 4718 && modus == 4718 && wunsch != "voll");
+    var solar = enable && modus == 4719 && wunsch == "voll" && (v == 4718 || (typeof extSolar !== "undefined" && extSolar));
+    if (solar) { extSolar = false; }
+    var ziel = stopp ? 1 : (solar ? 3 : start ? (modus == 4718 ? 2 : 3) : (enable ? (wunsch == "solar" ? 4719 : 4718) /* TEST-SOLAR alt: 4718 */ : (wunsch == "aus" ? 4721 : 4719)));
+    var neu = stopp || solar || start || ziel != modus;
+    if (stopp) { vorher = 4721; } else if (start || solar) { vorher = modus; } else { modus = ziel; vorher = ziel == 4721 ? 0 : ziel; }
+    if (ziel == 4718 || ziel == 4719) { warAus = false; brauchtSolar = false; }
+    neu ? ziel : 0;
+  in:
+  - name: modus
+    type: int
+    config:
+      source: modbus
+      uri: 192.168.30.14:502
+      id: 3
+      register:
+        address: 41471
+        type: holding
+        decode: uint32
+  - name: wunsch
+    type: string
+    config:
+      source: http
+      uri: http://localhost:7070/api/state
+      jq: '[(.result // .).loadpoints[]? | select(.title == "eCharger") | if .mode == "off" then "aus" elif .mode == "now" or .smartCostActive or .planActive or .minSocNotReached then "voll" else "solar" end][0] // "solar"'
+  out:
+  - name: ziel
+    type: int
+    config:
+      source: switch
+      switch:
+      - case: 1 # Stopp von aussen: evcc auf "Aus"
+        set:
+          source: http
+          uri: http://localhost:7070/api/loadpoints/1/mode/off
+          method: POST
+      - case: 2 # Start von aussen (Schnellladen): evcc auf "Schnell"
+        set:
+          source: http
+          uri: http://localhost:7070/api/loadpoints/1/mode/now
+          method: POST
+      - case: 3 # Start von aussen (Ueberschuss): evcc auf "Smart"
+        set:
+          source: http
+          uri: http://localhost:7070/api/loadpoints/1/mode/smart
+          method: POST
+      - case: 4718
+        set:
+          source: sequence
+          set:
+          - source: const
+            value: 4718
+            set:
+              source: modbus
+              uri: 192.168.30.14:502
+              id: 3
+              register:
+                address: 41471
+                type: writemultiple
+                decode: uint32
+      - case: 4719
+        set:
+          source: sequence
+          set:
+          - source: const
+            value: 4719
+            set:
+              source: modbus
+              uri: 192.168.30.14:502
+              id: 3
+              register:
+                address: 41471
+                type: writemultiple
+                decode: uint32
+      - case: 4721
+        set:
+          source: sequence
+          set:
+          - source: const
+            value: 4721
+            set:
+              source: modbus
+              uri: 192.168.30.14:502
+              id: 3
+              register:
+                address: 41471
+                type: writemultiple
+                decode: uint32
+      default:
+        source: sleep
+        duration: 0s
+maxcurrent: # Vorgabe jede Sekunde erneuern, weil SMA sie sonst ueberschreibt
+  source: watchdog
+  timeout: 2s
+  set:
+    source: js
+    vm: echarger
+    script: |
+      var v = typeof vorher == "undefined" ? 0 : vorher;
+      var ag = typeof angl === "undefined" ? 0 : angl; // TEST-SOLAR Angleich: Sperre nach eigenem Schreiben
+      if (ag > 0) { angl = ag - 1; }
+      var stopp = (v == 4718 || v == 4719) && modus == 4721 && wunsch != "aus";
+      var start = ag == 0 && (v == 4721 && (modus == 4718 || modus == 4719) && wunsch == "aus") || (v != 4718 && modus == 4718 && wunsch != "voll");
+      var solar = ag == 0 && v == 4718 && modus == 4719 && wunsch == "voll";
+      zaehler = (stopp || start || solar) ? (typeof zaehler == "undefined" ? 1 : zaehler + 1) : 0;
+      var erg = 0;
+      if (zaehler >= 2) { erg = stopp ? 1 : (modus == 4718 ? 2 : 3); vorher = modus; zaehler = 0; }
+      else if (zaehler == 0) { vorher = modus; if ((modus == 4718 || modus == 4719) /* TEST-SOLAR alt: modus == 4718 */ && wunsch != "aus") { erg = -Math.max(4350, Math.min(11040, maxcurrent * 690)); } }
+      if (zaehler == 0 && erg <= 0 && ag == 0) { // TEST-SOLAR Angleich: evcc-Modus bestimmt den Wallbox-Modus (Planer, Kosten, Mindest-SoC zaehlen als voll)
+        if (wunsch == "solar" && modus == 4718) { erg = 4; vorher = 4719; angl = 6; }
+        else if (wunsch == "voll" && modus == 4719 && v == 4719) { erg = 5; vorher = 4718; angl = 6; }
+      }
+      if (erg == 0 && zaehler == 0 && modus == 4721 && wunsch != "aus" && typeof brauchtSolar != "undefined" && brauchtSolar) { erg = 4; warAus = false; brauchtSolar = false; vorher = 4719; }
+      // TEST-DIAG: alle ~20 s Werte als Fehler ins Log, nur wenn evcc-Modus und Register nicht zusammenpassen
+      var dc = typeof diagz === "undefined" ? 0 : diagz + 1; diagz = dc;
+      if (dc % 20 == 0 && ((wunsch == "solar" && modus == 4718) || (wunsch == "voll" && modus == 4719))) { throw new Error("DIAG wunsch:" + wunsch + " modus:" + modus + " v:" + v + " ag:" + ag + " zaehler:" + zaehler + " erg:" + erg + " mc:" + maxcurrent); }
+      erg | 0;
+    in:
+    - name: modus
+      type: int
+      config:
+        source: modbus
+        uri: 192.168.30.14:502
+        id: 3
+        register:
+          address: 41471
+          type: holding
+          decode: uint32
+    - name: wunsch
+      type: string
+      config:
+        source: http
+        uri: http://localhost:7070/api/state
+        jq: '[(.result // .).loadpoints[]? | select(.title == "eCharger") | .mode][0] // "" | if . == "off" then "aus" else "an" end'
+    out:
+    - name: vorgabe
+      type: int
+      config:
+        source: switch
+        switch:
+        - case: 1 # Stopp von aussen: evcc auf "Aus"
+          set:
+            source: http
+            uri: http://localhost:7070/api/loadpoints/1/mode/off
+            method: POST
+        - case: 2 # Start von aussen (Schnellladen): evcc auf "Schnell"
+          set:
+            source: http
+            uri: http://localhost:7070/api/loadpoints/1/mode/now
+            method: POST
+        - case: 3 # Start von aussen (Ueberschuss): evcc auf "Smart"
+          set:
+            source: http
+            uri: http://localhost:7070/api/loadpoints/1/mode/smart
+            method: POST
+        - case: 4 # nach "Aus" auf "Smart": Wallbox zurueck auf Solar
+          set:
+            source: const
+            value: 4719
+            set:
+              source: modbus
+              uri: 192.168.30.14:502
+              id: 3
+              register:
+                address: 41471
+                type: writemultiple
+                decode: uint32
+        - case: 5 # TEST-SOLAR: evcc auf Schnell/Planer, Wallbox zurueck auf Schnellladen
+          set:
+            source: const
+            value: 4718
+            set:
+              source: modbus
+              uri: 192.168.30.14:502
+              id: 3
+              register:
+                address: 41471
+                type: writemultiple
+                decode: uint32
+        - case: 0
+          set:
+            source: sleep
+            duration: 0s
+        default: # W, negativ = laden, 4350 = 6 A dreiphasig
+          source: sequence
+          set:
+          - source: modbus
+            uri: 192.168.30.14:502
+            id: 3
+            register:
+              address: 41431
+              type: writemultiple
+              decode: int32
+          - source: modbus
+            uri: 192.168.30.14:502
+            id: 3
+            register:
+              address: 41433
+              type: writemultiple
+              decode: int32
+power:
+  source: modbus
+  uri: 192.168.30.14:502
+  id: 3
+  register:
+    address: 35457
+    type: input
+    decode: int32nan
+energy:
+  source: modbus
+  uri: 192.168.30.14:502
+  id: 3
+  register:
+    address: 35459
+    type: input
+    decode: uint64nan
+  scale: 0.001
